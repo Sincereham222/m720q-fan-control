@@ -2,3 +2,9 @@
 *.tmp
 *.old
 status.json
+
+bin/
+obj/
+publish/
+*.user
+.vs/
