@@ -19,7 +19,11 @@ by some other ThinkCentre tools (ports 0x62/0x66) doesn't work on this model; se
 - **Tray icon** showing CPU temperature, with RPM, duty and mode in the tooltip; left- or right-click for the menu.
 - **Runs at boot** as a SYSTEM scheduled task. The tray runs unelevated and only edits a config file.
 - **Safety:** 25% minimum duty, forced 100% at 90 °C CPU (until 85 °C), re-applies the setting if the
-  firmware drifts, and returns the fan to BIOS control on exit or after repeated sensor errors.
+  firmware drifts, and returns the fan to BIOS control on exit, after repeated sensor errors, or if
+  the fan reports 0 RPM for ~10 s while under manual control.
+- **Model check:** the installer and the service refuse to run unless Windows reports a
+  ThinkCentre M720q *and* the chip identifies as an NCT6686D. On anything else the service exits
+  without touching hardware.
 
 ## Requirements
 
@@ -57,7 +61,7 @@ the `//` comments below are for explanation only and must not go in the real fil
   "profile": "balanced",      // which entry of "profiles" to use in curve mode
   "fixedPercent": 50,
   "minPercent": 25,           // clamped to 20..60
-  "emergencyTemp": 90,        // forces 100% at/above this CPU temp (C)
+  "emergencyTemp": 90,        // forces 100% at/above this CPU temp (C), clamped to 60..95
   "pollSeconds": 2,
   "profiles": {
     "silent":      [[50, 25], [65, 32], [75, 50], [85, 80], [92, 100]],
@@ -73,6 +77,21 @@ is CPU package temperature (NCT6686D register 0x100). It rises immediately and f
 `service.log` in the same folder.
 
 Rough duty-to-RPM figures measured on one unit: 30% ≈ 840 RPM, 60% ≈ 3400 RPM, 90% ≈ 5700 RPM.
+
+## Security model
+
+- The service runs as SYSTEM from `C:\Program Files\M720qFanControl`, which only administrators can modify.
+- `C:\ProgramData\M720qFanControl` is recreated by the installer, owned by Administrators, with
+  inheritance removed. SYSTEM and Administrators have full control and Users can only read. The one
+  exception is `config.json`, whose *contents* Users can write but which they can't delete,
+  replace or turn into a link. The SYSTEM-written `status.json` and `service.log` therefore can't be
+  redirected by a standard user.
+- `config.json` is treated as untrusted. It is size-limited and parsed as JSON only, and every
+  value is checked to be a finite number and clamped (min duty 20–60%, emergency temperature
+  60–95 °C, 2–16 curve points).
+- PowerShell's `Add-Type` compiles into an admin-only `tmp` folder inside the install directory, not the shared `C:\Windows\Temp`.
+- Any local user who can log in can change the fan mode, within the limits above. This is intended for a
+  personal machine.
 
 ## Uninstall
 

@@ -22,13 +22,13 @@ public static class IconUtil { [DllImport("user32.dll")] public static extern bo
 function Get-Json([string]$p) { try { Get-Content $p -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
 function Set-ConfigValues([hashtable]$values) {
     $c = Get-Json $ConfigPath
-    if (-not $c) { [System.Windows.Forms.MessageBox]::Show("Can't read $ConfigPath"); return }
+    if (-not $c) { [System.Windows.Forms.MessageBox]::Show("Can't read $ConfigPath") | Out-Null; return }
     foreach ($k in $values.Keys) {
         if ($c.PSObject.Properties[$k]) { $c.$k = $values[$k] } else { $c | Add-Member -NotePropertyName $k -NotePropertyValue $values[$k] }
     }
-    $tmp = "$ConfigPath.$PID.tmp"
-    $c | ConvertTo-Json -Depth 6 | Set-Content -Path $tmp -Encoding utf8
-    Move-Item $tmp $ConfigPath -Force
+    # written in place: users have write access to this one file only (not the folder)
+    try { [IO.File]::WriteAllText($ConfigPath, ($c | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false)) }
+    catch { [System.Windows.Forms.MessageBox]::Show("Couldn't save settings: $($_.Exception.Message)") | Out-Null }
     Update-Ui
 }
 

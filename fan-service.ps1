@@ -2,9 +2,15 @@
 <#
   M720q fan controller service (NCT6686D, fan channel 1: mode bit 0x02 in 0x0A00, duty 0x0A29).
   Runs as SYSTEM via scheduled task. Reads C:\ProgramData\M720qFanControl\config.json,
-  writes status.json there. Returns the fan to BIOS control in mode "auto" and on normal exit.
+  writes status.json and service.log there. Returns the fan to BIOS control in mode "auto",
+  on exit, on repeated sensor errors and when the fan stalls.
 
-  Handshake (from btyufe/nec8mon, verified on this machine 2026-12-02):
+  Security notes:
+  - The data folder is admin/SYSTEM-writable only (set by install.ps1); users may only write
+    the contents of config.json, which is parsed as data and validated here.
+  - TEMP/TMP point at an admin-only folder so Add-Type never compiles in a user-writable place.
+
+  Handshake (from btyufe/nec8mon, verified on an M720q):
     0x0A01 <- 0x80, wait CF8 ready; 0x0A00 |= 0x02; 0x0A29 <- duty; 0x0A01 <- 0x00 (lock manual)
     release: 0x0A01 <- 0x80; clear bit; 0x0A29 <- original; 0x0A01 <- 0x40 (hand back to BIOS)
 #>
@@ -14,12 +20,32 @@ $DataDir = Join-Path $env:ProgramData 'M720qFanControl'
 $ConfigPath = Join-Path $DataDir 'config.json'
 $StatusPath = Join-Path $DataDir 'status.json'
 $LogPath = Join-Path $DataDir 'service.log'
+$MaxConfigBytes = 64KB
 
 function Write-Log([string]$m) {
     try {
-        if ((Test-Path $LogPath) -and (Get-Item $LogPath).Length -gt 1MB) { Move-Item $LogPath "$LogPath.old" -Force }
-        Add-Content -Path $LogPath -Value ('{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $m) -Encoding utf8
+        if ((Test-Path -LiteralPath $LogPath) -and (Get-Item -LiteralPath $LogPath).Length -gt 1MB) { Move-Item -LiteralPath $LogPath "$LogPath.old" -Force }
+        Add-Content -LiteralPath $LogPath -Value ('{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $m) -Encoding utf8
     } catch {}
+}
+
+# ---------- environment checks (no hardware access before these pass) ----------
+function Test-NotReparse([string]$p) {
+    if (Test-Path -LiteralPath $p) {
+        if ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$p is a link/junction; refusing to run" }
+    }
+}
+Test-NotReparse $DataDir
+$tmpDir = Join-Path $InstallDir 'tmp'
+New-Item -ItemType Directory -Force $tmpDir | Out-Null
+Test-NotReparse $tmpDir
+$env:TEMP = $tmpDir; $env:TMP = $tmpDir
+
+$family = (Get-CimInstance Win32_ComputerSystem).SystemFamily
+$version = (Get-CimInstance Win32_ComputerSystemProduct).Version
+if (-not (($family -match 'ThinkCentre M720q') -or ($version -match 'ThinkCentre M720q'))) {
+    Write-Log "Unsupported system ('$family' / '$version'); this service only supports the ThinkCentre M720q. Exiting without touching hardware."
+    exit 0
 }
 
 Add-Type -TypeDefinition @'
@@ -42,8 +68,13 @@ function Invoke-Io([string]$fn, [uint64[]]$in, [int]$outN) {
 }
 
 $mutex = New-Object System.Threading.Mutex($false, 'Global\Access_ISABUS.HTP.Method')
-function Lock { if (-not $mutex.WaitOne(2000)) { throw 'ISA bus mutex busy' } }
-function Unlock { $mutex.ReleaseMutex() }
+$script:locked = $false
+function Lock {
+    try { $ok = $mutex.WaitOne(2000) } catch [System.Threading.AbandonedMutexException] { $ok = $true }
+    if (-not $ok) { throw 'ISA bus mutex busy' }
+    $script:locked = $true
+}
+function Unlock { if ($script:locked) { $script:locked = $false; $mutex.ReleaseMutex() } }
 
 # ---------- low level ----------
 function Initialize-Chip {
@@ -113,49 +144,60 @@ function Set-ManualDuty([int]$raw) {
         Start-Sleep -Milliseconds 50
     } finally { Unlock }
 }
-function Restore-Bios {
-    Lock; try {
+function Restore-Bios([switch]$Force) {
+    # -Force: if the bus mutex can't be had (e.g. another process holds it), restore anyway;
+    # leaving the fan in manual mode is the worse outcome.
+    $got = $true
+    try { Lock } catch { if (-not $Force) { throw }; $got = $false; Write-Log 'Restore: mutex unavailable, restoring without it' }
+    try {
         Open-Config
         Write-Ec 0xA00 ((Read-Ec 0xA00) -band (-bnot 0x02))
         Write-Ec 0xA29 $script:origCmd
         Write-Ec 0xA01 0x40
         Start-Sleep -Milliseconds 50
-    } finally { Unlock }
+    } finally { if ($got) { Unlock } }
 }
 
-# ---------- config ----------
-$DefaultConfig = [ordered]@{
-    mode          = 'curve'         # auto | curve | fixed
-    profile       = 'balanced'
-    fixedPercent  = 50
-    minPercent    = 25
-    emergencyTemp = 90
-    pollSeconds   = 2
-    profiles      = [ordered]@{
-        silent      = @(@(50, 25), @(65, 32), @(75, 50), @(85, 80), @(92, 100))
-        balanced    = @(@(45, 28), @(60, 38), @(70, 55), @(80, 75), @(88, 100))
-        performance = @(@(40, 40), @(55, 55), @(65, 70), @(75, 90), @(82, 100))
+# ---------- config (untrusted: users can edit config.json) ----------
+function ConvertTo-Finite($v, [string]$name) {
+    $d = 0.0
+    if ($null -eq $v -or -not [double]::TryParse([string]$v, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -or [double]::IsNaN($d) -or [double]::IsInfinity($d)) {
+        throw "$name is not a number"
     }
+    $d
 }
+function Limit([double]$v, [double]$lo, [double]$hi) { [Math]::Min($hi, [Math]::Max($lo, $v)) }
 function Read-Config {
-    $c = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+    $fi = Get-Item -LiteralPath $ConfigPath -Force
+    if ($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'config.json is a link' }
+    if ($fi.Length -gt $MaxConfigBytes) { throw 'config.json is too large' }
+    $c = [IO.File]::ReadAllText($fi.FullName) | ConvertFrom-Json
     $mode = [string]$c.mode
-    if ($mode -notin 'auto', 'curve', 'fixed') { throw "bad mode '$mode'" }
+    if ($mode -notin 'auto', 'curve', 'fixed') { throw 'mode must be auto, curve or fixed' }
     $cfg = [ordered]@{
         mode          = $mode
-        profile       = [string]$c.profile
-        fixedPercent  = [Math]::Min(100, [Math]::Max(0, [double]$c.fixedPercent))
-        minPercent    = [Math]::Min(60, [Math]::Max(20, [double]$c.minPercent))
-        emergencyTemp = [Math]::Min(98, [Math]::Max(60, [double]$c.emergencyTemp))
-        pollSeconds   = [Math]::Min(10, [Math]::Max(1, [double]$c.pollSeconds))
+        profile       = ''
+        fixedPercent  = Limit (ConvertTo-Finite $c.fixedPercent 'fixedPercent') 0 100
+        minPercent    = Limit (ConvertTo-Finite $c.minPercent 'minPercent') 20 60
+        emergencyTemp = Limit (ConvertTo-Finite $c.emergencyTemp 'emergencyTemp') 60 95
+        pollSeconds   = Limit (ConvertTo-Finite $c.pollSeconds 'pollSeconds') 1 10
         curve         = $null
     }
     if ($mode -eq 'curve') {
-        $pts = $c.profiles.($cfg.profile)
-        if (-not $pts) { throw "profile '$($cfg.profile)' not found" }
-        $curve = @(foreach ($p in $pts) { , @([double]$p[0], [Math]::Min(100, [Math]::Max(0, [double]$p[1]))) }) | Sort-Object { $_[0] }
-        if ($curve.Count -lt 2) { throw 'curve needs at least 2 points' }
-        $cfg.curve = $curve
+        $name = [string]$c.profile
+        if ($name -notmatch '^[A-Za-z0-9_-]{1,32}$') { throw 'profile name must be 1-32 letters, digits, _ or -' }
+        $prop = $c.profiles.PSObject.Properties | Where-Object { $_.MemberType -eq 'NoteProperty' -and $_.Name -eq $name }
+        if (-not $prop) { throw "profile '$name' not found" }
+        $pts = @($prop.Value)
+        if ($pts.Count -lt 2 -or $pts.Count -gt 16) { throw 'curve needs 2-16 points' }
+        $curve = New-Object System.Collections.Generic.List[double[]]
+        foreach ($p in $pts) {
+            $pp = @($p)
+            if ($pp.Count -ne 2) { throw 'each curve point must be [tempC, percent]' }
+            $curve.Add([double[]]@((Limit (ConvertTo-Finite $pp[0] 'curve temp') 0 110), (Limit (ConvertTo-Finite $pp[1] 'curve percent') 0 100)))
+        }
+        $cfg.profile = $name
+        $cfg.curve = @($curve | Sort-Object { $_[0] })
     }
     $cfg
 }
@@ -169,19 +211,18 @@ function Get-CurvePercent($curve, [double]$t) {
     }
     return $curve[-1][1]
 }
-function Write-JsonAtomic($obj, [string]$path) {
-    $tmp = "$path.tmp"
-    $obj | ConvertTo-Json -Depth 6 | Set-Content -Path $tmp -Encoding utf8
-    Move-Item -Path $tmp -Destination $path -Force
+function Write-Status($obj) {
+    $tmp = "$StatusPath.tmp"
+    $obj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding utf8
+    Move-Item -LiteralPath $tmp -Destination $StatusPath -Force
 }
 
 # ---------- main ----------
-New-Item -ItemType Directory -Force $DataDir | Out-Null
-if (-not (Test-Path $ConfigPath)) { Write-JsonAtomic $DefaultConfig $ConfigPath }
-
 $script:origCmd = 0xB2
 $owned = $false
+$exitCode = 0
 try {
+    if (-not (Test-Path -LiteralPath $ConfigPath)) { throw "Missing $ConfigPath (run install.ps1)" }
     Initialize-Chip
     Lock; try { $m = Read-Ec 0xA00; $c = Read-Ec 0xA29 } finally { Unlock }
     if (($m -band 0x02) -eq 0) { $script:origCmd = $c }   # only trust A29 as "BIOS value" when not already manual
@@ -189,18 +230,18 @@ try {
 
     $cfg = $null; $cfgStamp = [datetime]::MinValue
     $tempUsed = $null; $emergency = $false; $lastRaw = -1; $fails = 0; $note = ''
+    $stallTicks = 0; $stalled = $false
     while ($true) {
-        # reload config when it changes
+        # reload config when it changes; on error keep the previous settings and retry next tick
         try {
-            $stamp = (Get-Item $ConfigPath).LastWriteTimeUtc
+            $stamp = (Get-Item -LiteralPath $ConfigPath -Force).LastWriteTimeUtc
             if ($stamp -ne $cfgStamp) {
-                $cfg = Read-Config; $cfgStamp = $stamp; $lastRaw = -1; $note = ''
+                $cfg = Read-Config; $cfgStamp = $stamp; $lastRaw = -1; $note = ''; $stalled = $false; $stallTicks = 0
                 Write-Log "Config: mode=$($cfg.mode) profile=$($cfg.profile) fixed=$($cfg.fixedPercent)"
             }
         } catch {
             $msg = "config error (keeping previous settings): $($_.Exception.Message)"
-            if (-not $cfg) { $cfg = @{ mode = 'auto'; profile = ''; fixedPercent = 50; pollSeconds = 2; emergencyTemp = 90; minPercent = 25 } }
-            if ($stamp) { $cfgStamp = $stamp }
+            if (-not $cfg) { $cfg = @{ mode = 'auto'; profile = ''; fixedPercent = 50; pollSeconds = 2; emergencyTemp = 90; minPercent = 25; curve = $null } }
             if ($msg -ne $note) { Write-Log $msg }
             $note = $msg
         }
@@ -220,10 +261,19 @@ try {
         if ($s.cpu -ge $cfg.emergencyTemp) { if (-not $emergency) { Write-Log "EMERGENCY: CPU $($s.cpu) C" }; $emergency = $true }
         elseif ($s.cpu -lt $cfg.emergencyTemp - 5) { $emergency = $false }
 
+        # stall guard: fan reports 0 RPM for ~10 s while we drive it -> give control back to BIOS
+        if ($owned -and $s.rpm -eq 0) { $stallTicks++ } else { $stallTicks = 0 }
+        if ($stallTicks -ge [Math]::Ceiling(10 / $cfg.pollSeconds) -and -not $stalled) {
+            $stalled = $true
+            Write-Log 'Fan reports 0 RPM under manual control; returning it to BIOS until the config changes'
+            $note = 'fan stalled under manual control; BIOS in control until settings change'
+        }
+
         $target = $null
-        if ($emergency) { $target = 100 }
+        if ($stalled) { $target = $null }
+        elseif ($emergency) { $target = 100 }
         elseif ($cfg.mode -eq 'fixed') { $target = $cfg.fixedPercent }
-        elseif ($cfg.mode -eq 'curve') { $target = Get-CurvePercent $cfg.curve $tempUsed }
+        elseif ($cfg.mode -eq 'curve' -and $cfg.curve) { $target = Get-CurvePercent $cfg.curve $tempUsed }
 
         if ($null -eq $target) {
             if ($owned -or ($s.mode -band 0x02)) { Restore-Bios; $owned = $false; $lastRaw = -1; Write-Log 'Returned fan to BIOS control' }
@@ -241,12 +291,12 @@ try {
         }
 
         try {
-            Write-JsonAtomic ([ordered]@{
+            Write-Status ([ordered]@{
                 time = (Get-Date).ToString('o'); cpu = $s.cpu; cpuHot = $s.cpuHot; ambient = $s.ambient
                 rpm = $s.rpm; dutyPercent = [Math]::Round($s.dutyRaw / 2.55); control = $(if ($owned) { 'manual' } else { 'bios' })
                 mode = $cfg.mode; profile = $cfg.profile; targetPercent = $(if ($null -ne $target) { [Math]::Round($target) } else { $null })
                 emergency = $emergency; note = $note
-            }) $StatusPath
+            })
         } catch {}
 
         Start-Sleep -Milliseconds ([int]($cfg.pollSeconds * 1000))
@@ -254,10 +304,11 @@ try {
 }
 catch {
     Write-Log "FATAL: $($_.Exception.Message)"
-    throw
+    $exitCode = 1
 }
 finally {
-    if ($owned -and $script:base) { try { Restore-Bios; Write-Log 'Exit: returned fan to BIOS control' } catch { Write-Log "Exit restore failed: $($_.Exception.Message)" } }
+    if ($owned -and $script:base) { try { Restore-Bios -Force; Write-Log 'Exit: returned fan to BIOS control' } catch { Write-Log "Exit restore failed: $($_.Exception.Message)" } }
     if ($script:lpc -and $script:lpc -ne [IntPtr]::Zero) { [void][PawnIO]::pawnio_close($script:lpc) }
     $mutex.Dispose()
 }
+exit $exitCode
